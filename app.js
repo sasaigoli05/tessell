@@ -38,6 +38,7 @@ function points(){
 
 function art(t,f=face,guides=$('guides').checked){
     let p=points(),s=edges(t,f);
+
     let pal=f==='cool'
         ? ['#245b72','#579b9d','#a9c9c5']
         : ['#984c38','#cb8c46','#e6c17d'];
@@ -80,6 +81,7 @@ function render(){
     for(let x=-12;x<=12;x++){
         for(let y=-12;y<=12;y++){
             let [a,c]=center(x,y);
+
             cells+=`<g transform="translate(${a} ${c})" data-cell="${x},${y}"><polygon points="${points().map(p=>p.join(',')).join(' ')}" fill="#f3f0e7" stroke="#d9d7ca" stroke-width=".7"/></g>`;
         }
     }
@@ -102,20 +104,34 @@ function render(){
         `<svg data-tile="${t.id}" class="${selected===t.id?'selected':''}" viewBox="-30 -30 60 60">${art(t)}</svg>`
     ).join('');
 
+    const remaining=room
+        ? (state?.bag?.length||0)
+        : bag.length;
+
+    const playerCount=room
+        ? Object.keys(state?.players||{}).length
+        : 1;
+
+    const finalRace=remaining<playerCount;
+
     $('stats').textContent=
-        `${v.placed}/${tiles.length} placed · ${room?(state?.bag?.length||0):bag.length} in bag`;
+        `${v.placed}/${tiles.length} placed · ${remaining} in bag`;
 
     $('validity').textContent=v.valid
-        ? 'Ready!'
+        ? (finalRace?'Ready to tessellate!':'Ready to morph!')
         : `${v.bad.size} mismatched · ${v.unsupported.size} unsupported · ${v.leaves} endpoints`;
+
+    $('call').textContent=finalRace
+        ? 'TESSELLATE!'
+        : 'MORPH!';
 
     $('call').disabled=!v.valid;
     $('solve').hidden=!!room;
 
     $('shift').disabled=selected===null||
         (room
-            ? (state?.bag?.length||0)<Math.max(2,Object.keys(state.players).length)
-            : bag.length<2);
+            ? remaining<Math.max(2,playerCount)
+            : remaining<2);
 }
 
 function select(id){
@@ -243,7 +259,11 @@ for(let b of document.querySelectorAll('[data-mode]')){
 
 function begin(){
     page('game');
-    $('title').textContent=mode==='original'?'Original':'Hive';
+
+    $('title').textContent=mode==='original'
+        ? 'Original'
+        : 'Hive';
+
     started=Date.now();
     metrics={moves:0,shifts:0,draws:0};
     render();
@@ -255,6 +275,8 @@ $('solo').onclick=()=>{
     face=$('face').value;
     bag=shuffle(inventory(mode)).slice(0,24);
     tiles=bag.splice(0,8);
+    selected=null;
+    round=-1;
     begin();
 };
 
@@ -356,7 +378,7 @@ async function tx(fn){
 }
 
 const player=()=>({
-    name:$('name').value.trim()||'Artist',
+    name:($('name').value.trim()||'Artist').slice(0,24),
     face:$('face').value,
     hand:[],
     board:[]
@@ -464,10 +486,14 @@ async function maintain(){
             return v;
         });
 
-        await api.set(
-            api.ref(db,'expiry/'+room),
-            now()+TTL
-        );
+        try{
+            await api.set(
+                api.ref(db,'expiry/'+room),
+                now()+TTL
+            );
+        }catch(e){
+            console.warn('Expiry update failed:',e);
+        }
     }
 }
 
@@ -524,7 +550,7 @@ function watch(){
 
             $('outcome').textContent=state.timedOut
                 ? 'Time limit reached'
-                : (state.players[state.winner]?.name||'Player')+' wins!';
+                : 'TESSELLATE! '+(state.players[state.winner]?.name||'Player')+' wins!';
 
         }else{
             let hand=p.hand||[];
@@ -537,6 +563,7 @@ function watch(){
 
                 lastGame=state.gameId;
                 selected=null;
+                round=-1;
             }
 
             let old=new Map(tiles.map(t=>[t.id,t]));
@@ -545,8 +572,10 @@ function watch(){
 
             if($('game').hidden)begin();
 
-            if(round>=0&&state.round>round)
+            if(round>=0&&state.round>round){
                 metrics.draws+=state.round-round;
+                msg('MORPH! Everyone draws another tile.');
+            }
 
             round=state.round;
 
@@ -559,7 +588,8 @@ function watch(){
         }
 
         if(!presenceOff)presence();
-    });
+
+    },e=>msg('Room connection error: '+e.message));
 
     heartbeat=setInterval(
         ()=>maintain().catch(e=>msg(e.message)),
@@ -572,6 +602,7 @@ function safe(fn){
         try{
             await fn();
         }catch(e){
+            console.error(e);
             msg(e.message);
         }
     };
@@ -591,13 +622,20 @@ async function cleanup(){
         try{
             await api.remove(api.ref(db,'rooms/'+id));
             await api.remove(api.ref(db,'expiry/'+id));
-        }catch{}
+        }catch(e){
+            console.warn('Room cleanup skipped:',id,e);
+        }
     }
 }
 
 $('create').onclick=safe(async()=>{
     await connect();
-    await cleanup();
+
+    try{
+        await cleanup();
+    }catch(e){
+        console.warn('Abandoned-room cleanup unavailable:',e);
+    }
 
     room=Array.from(
         crypto.getRandomValues(new Uint8Array(6)),
@@ -617,13 +655,19 @@ $('create').onclick=safe(async()=>{
         {applyLocally:false}
     );
 
-    if(!r.committed)
+    if(!r.committed){
+        room=null;
         throw Error('Room code collision; try again.');
+    }
 
-    await api.set(
-        api.ref(db,'expiry/'+room),
-        now()+TTL
-    );
+    try{
+        await api.set(
+            api.ref(db,'expiry/'+room),
+            now()+TTL
+        );
+    }catch(e){
+        console.warn('Room expiry index unavailable:',e);
+    }
 
     watch();
 });
@@ -654,11 +698,13 @@ $('join').onclick=safe(async()=>{
     watch();
 });
 
-$('copy').onclick=safe(()=>
-    navigator.clipboard.writeText(
+$('copy').onclick=safe(async()=>{
+    await navigator.clipboard.writeText(
         location.origin+location.pathname+'?room='+room
-    )
-);
+    );
+
+    msg('Room link copied!');
+});
 
 $('start').onclick=safe(()=>tx(s=>{
     if(s.host!==uid||s.status!=='lobby')return;
@@ -759,7 +805,11 @@ async function leave(){
         });
 
         if(!(await api.get(api.ref(db,'rooms/'+id))).exists()){
-            await api.remove(api.ref(db,'expiry/'+id));
+            try{
+                await api.remove(api.ref(db,'expiry/'+id));
+            }catch(e){
+                console.warn('Expiry cleanup failed:',e);
+            }
         }
 
     }finally{
@@ -771,6 +821,9 @@ async function leave(){
         room=null;
         state=null;
         tiles=[];
+        selected=null;
+        round=-1;
+        lastGame=null;
         leaving=false;
 
         page('home');
@@ -825,15 +878,20 @@ $('call').onclick=safe(async()=>{
         if(!bag.length){
             gallery({
                 solo:{
-                    name:$('name').value,
+                    name:$('name').value||'Artist',
                     face,
                     board:tiles
                 }
             });
+
+            $('outcome').textContent='TESSELLATE! Your masterpiece is complete.';
+            $('again').hidden=true;
+
         }else{
             tiles.push(bag.pop());
             metrics.draws++;
             changed();
+            msg('MORPH! Draw another tile.');
         }
 
         return;
@@ -873,6 +931,7 @@ $('call').onclick=safe(async()=>{
 
         s.bag=b;
         s.round++;
+        s.lastMorph=uid;
 
         return s;
     });
@@ -888,6 +947,8 @@ $('shift').onclick=safe(async()=>{
 
         let old=tiles.find(t=>t.id===id);
 
+        if(!old)return;
+
         tiles=tiles.filter(t=>t.id!==id);
         tiles.push(bag.pop(),bag.pop());
 
@@ -899,6 +960,8 @@ $('shift').onclick=safe(async()=>{
         selected=null;
         metrics.shifts++;
         changed();
+
+        msg('SHIFT! One tile exchanged for two.');
 
         return;
     }
@@ -927,7 +990,10 @@ $('shift').onclick=safe(async()=>{
         return s;
     });
 
-    if(result.committed)metrics.shifts++;
+    if(result.committed){
+        metrics.shifts++;
+        msg('SHIFT! One tile exchanged for two.');
+    }
 
     selected=null;
     render();
